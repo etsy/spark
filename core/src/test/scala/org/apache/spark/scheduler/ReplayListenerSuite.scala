@@ -19,6 +19,7 @@ package org.apache.spark.scheduler
 
 import java.io._
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.ArrayBuffer
@@ -33,9 +34,9 @@ import org.apache.spark._
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.deploy.history.EventLogFileReader
 import org.apache.spark.deploy.history.EventLogTestHelper._
-import org.apache.spark.internal.config.History
+import org.apache.spark.internal.config.{ConfigEntry, History}
 import org.apache.spark.io.{CompressionCodec, LZ4CompressionCodec}
-import org.apache.spark.util.{JsonProtocol, JsonProtocolSuite, Utils}
+import org.apache.spark.util.{JsonProtocol, JsonProtocolSuite, ThreadUtils, Utils}
 
 /**
  * Test whether ReplayListenerBus replays events from logs correctly.
@@ -51,6 +52,329 @@ class ReplayListenerSuite extends SparkFunSuite with BeforeAndAfter with LocalSp
 
   after {
     Utils.deleteRecursively(testDir)
+  }
+
+  test("Parallel parsing configuration defaults and size units") {
+    val conf = new SparkConf(false)
+    assert(conf.get(History.EVENT_LOG_PARSER_THREADS) === 1)
+    assert(conf.get(History.EVENT_LOG_PARSER_MAX_BATCH_LINES) === 256)
+    assert(conf.get(History.EVENT_LOG_PARSER_MAX_BATCH_SIZE) === 512L * 1024)
+
+    conf.set(History.EVENT_LOG_PARSER_THREADS, 2)
+      .set(History.EVENT_LOG_PARSER_MAX_BATCH_LINES, 7)
+      .set(History.EVENT_LOG_PARSER_MAX_BATCH_SIZE.key, "1m")
+    assert(conf.get(History.EVENT_LOG_PARSER_THREADS) === 2)
+    assert(conf.get(History.EVENT_LOG_PARSER_MAX_BATCH_LINES) === 7)
+    assert(conf.get(History.EVENT_LOG_PARSER_MAX_BATCH_SIZE) === 1024L * 1024)
+  }
+
+  test("Parallel parsing configuration rejects non-positive limits") {
+    val entries: Seq[ConfigEntry[_]] = Seq(History.EVENT_LOG_PARSER_THREADS,
+      History.EVENT_LOG_PARSER_MAX_BATCH_LINES, History.EVENT_LOG_PARSER_MAX_BATCH_SIZE)
+    for (entry <- entries; value <- Seq("0", "-1")) {
+      val conf = new SparkConf(false).set(entry.key, value)
+      intercept[IllegalArgumentException] {
+        conf.get(entry)
+      }
+    }
+  }
+
+  test("Parallel JSON parsing uses four threads and delivers results in source order") {
+    val pool = ThreadUtils.newDaemonFixedThreadPool(4, "parallel-replay-test")
+    val started = new CountDownLatch(4)
+    val lastCompleted = new CountDownLatch(1)
+    val workerNames = ConcurrentHashMap.newKeySet[String]()
+    val completed = new ConcurrentLinkedQueue[Int]()
+    val parser = new ReplayListenerBus.OrderedEventParser(
+      (0 until 12).iterator.map(i => (i.toString, i)), pool, 4, line => {
+        val index = line.toInt
+        workerNames.add(Thread.currentThread().getName)
+        if (index < 4) {
+          started.countDown()
+          assert(started.await(5, TimeUnit.SECONDS))
+        }
+        if (index == 0) assert(lastCompleted.await(5, TimeUnit.SECONDS))
+        val json = JsonProtocol.parseEventJson(line)
+        completed.add(index)
+        if (index == 3) lastCompleted.countDown()
+        json
+      }, maxBatchLines = 1)
+    try {
+      val results = parser.toVector
+      assert(results.map(_._2) === (0 until 12))
+      assert(results.map(_._1.json.get.asInt()) === (0 until 12))
+      assert(workerNames.size() === 4)
+      assert(completed.peek() != 0)
+    } finally {
+      lastCompleted.countDown()
+      parser.close()
+      pool.shutdownNow()
+      assert(pool.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  test("Parallel JSON parsing bounds pending input by batch count and bytes") {
+    val pool = ThreadUtils.newDaemonFixedThreadPool(4, "parallel-replay-test")
+    val reads = new AtomicInteger()
+    val parser = new ReplayListenerBus.OrderedEventParser(
+      (0 until 10000).iterator.map { i =>
+        reads.incrementAndGet()
+        (" " * 31 + i.toString, i)
+      }, pool, 4, JsonProtocol.parseEventJson, maxBatchLines = 1000, maxBatchBytes = 64)
+    try {
+      assert(parser.hasNext)
+      assert(reads.get() <= 5)
+      assert(parser.next()._2 === 0)
+      assert(reads.get() <= 6)
+    } finally {
+      parser.close()
+      pool.shutdownNow()
+      assert(pool.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  test("Parallel JSON parsing bounds pending input by the configured line count") {
+    val pool = ThreadUtils.newDaemonFixedThreadPool(4, "parallel-replay-test")
+    val reads = new AtomicInteger()
+    val parser = new ReplayListenerBus.OrderedEventParser(
+      (0 until 10000).iterator.map { i =>
+        reads.incrementAndGet()
+        (i.toString, i)
+      }, pool, 4, JsonProtocol.parseEventJson, maxBatchLines = 2, maxBatchBytes = 1024 * 1024)
+    try {
+      assert(parser.hasNext)
+      assert(reads.get() === 8)
+      assert(parser.next()._2 === 0)
+      assert(reads.get() === 10)
+    } finally {
+      parser.close()
+      pool.shutdownNow()
+      assert(pool.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  gridTest("Replay with custom thread and batch limits preserves event order")(Seq(1, 2, 6)) {
+      threads =>
+    val bus = new ReplayListenerBus()
+    val caller = Thread.currentThread()
+    val observed = new ArrayBuffer[Long]()
+    bus.addListener(new SparkListener {
+      override def onApplicationEnd(event: SparkListenerApplicationEnd): Unit = {
+        assert(Thread.currentThread() === caller)
+        observed += event.time
+      }
+    })
+    val times = (0L until 1000L)
+    val lines = times.map { time =>
+      JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(time))
+    }
+    bus.withParallelParsing(threads, maxBatchLines = 3, maxBatchBytes = 128) {
+      assert(bus.replay(new ByteArrayInputStream(lines.mkString("\n")
+        .getBytes(StandardCharsets.UTF_8)), "custom-parser-limits"))
+    }
+    assert(observed.toSeq === times)
+  }
+
+  test("Parallel JSON parsing preserves interruption while waiting for a thread") {
+    val pool = ThreadUtils.newDaemonFixedThreadPool(4, "parallel-replay-test")
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val parser = new ReplayListenerBus.OrderedEventParser(
+      Iterator(("1", 0)), pool, 4, line => {
+        started.countDown()
+        release.await()
+        JsonProtocol.parseEventJson(line)
+      })
+    try {
+      assert(parser.hasNext)
+      assert(started.await(5, TimeUnit.SECONDS))
+      Thread.currentThread().interrupt()
+      intercept[InterruptedException] { parser.next() }
+      assert(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+      release.countDown()
+      parser.close()
+      pool.shutdownNow()
+      assert(pool.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  test("Parallel JSON parsing propagates fatal parsing thread errors without wrapping") {
+    val pool = ThreadUtils.newDaemonFixedThreadPool(4, "parallel-replay-test")
+    val failure = new LinkageError("injected worker failure")
+    val parser = new ReplayListenerBus.OrderedEventParser(
+      Iterator(("1", 0)), pool, 4, _ => throw failure)
+    try {
+      assert(intercept[LinkageError] { parser.next() } eq failure)
+    } finally {
+      parser.close()
+      pool.shutdownNow()
+      assert(pool.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  test("Parallel JSON parsing isolates a line larger than the batch byte budget") {
+    val pool = ThreadUtils.newDaemonFixedThreadPool(4, "parallel-replay-test")
+    val reads = new AtomicInteger()
+    val lines = Seq("0", "\"" + "x" * 1000 + "\"", "2", "\"" + "y" * 1000 + "\"")
+    val parser = new ReplayListenerBus.OrderedEventParser(
+      lines.iterator.zipWithIndex.map { entry =>
+        reads.incrementAndGet()
+        entry
+      },
+      pool, 4, JsonProtocol.parseEventJson, maxBatchBytes = 64)
+    try {
+      assert(parser.hasNext)
+      assert(reads.get() === 2)
+      assert(parser.next()._2 === 0)
+      assert(reads.get() === 2)
+      assert(parser.next()._1.json.get.asText() === "x" * 1000)
+      assert(reads.get() === 2)
+      assert(parser.next()._2 === 2)
+      assert(parser.next()._1.json.get.asText() === "y" * 1000)
+      assert(!parser.hasNext)
+    } finally {
+      parser.close()
+      pool.shutdownNow()
+      assert(pool.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  test("Parallel replay preserves parse failures, truncation, unknown events and UTF-8 limits") {
+    val start = JsonProtocol.sparkEventToJsonString(
+      SparkListenerApplicationStart("parallel", Some("app"), 1L, "user", None))
+    val end = JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(2L))
+    val unknown = """{"Event":"UnknownParallelReplayEvent"}"""
+    val samples = Seq(
+      s"$start\n$unknown\n$end\n",
+      s"$start\n{broken\n$end\n",
+      s"$start\n$end\n{broken",
+      s"$start\n${"x" * 2000}\n$end\r\n",
+      s"$start\n$end\n")
+      .map(_.getBytes(StandardCharsets.UTF_8)) :+
+      (s"$start\n".getBytes(StandardCharsets.UTF_8) ++ Array(0xff.toByte))
+
+    for (bytes <- samples; truncated <- Seq(false, true)) {
+      def run(threads: Int): (Either[Class[_], Boolean], Seq[String], Long) = {
+        val bus = new ReplayListenerBus(1024)
+        val listener = new EventBufferingListener
+        bus.addListener(listener)
+        val result: Either[Class[_], Boolean] = try {
+          Right(bus.withParallelParsing(threads) {
+            bus.replay(new ByteArrayInputStream(bytes), "parallel-errors", truncated)
+          })
+        } catch {
+          case e: Exception => Left(e.getClass)
+        }
+        (result, listener.loggedEvents.toVector, bus.numSkippedLines)
+      }
+      assert(run(4) === run(1))
+    }
+  }
+
+  test("Parallel replay delivers the valid prefix before a read failure") {
+    val event = JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(123L))
+    val bytes = s"$event\n".getBytes(StandardCharsets.UTF_8)
+    for (truncated <- Seq(false, true)) {
+      val bus = new ReplayListenerBus()
+      val listener = new EventBufferingListener
+      bus.addListener(listener)
+      val input = new ByteArrayInputStream(bytes) {
+        override def read(b: Array[Byte], off: Int, len: Int): Int = {
+          if (available() == 0) throw new EOFException("injected read failure")
+          super.read(b, off, len)
+        }
+      }
+      bus.withParallelParsing(4) {
+        if (truncated) {
+          assert(!bus.replay(input, "parallel-io", maybeTruncated = true))
+        } else {
+          intercept[EOFException] { bus.replay(input, "parallel-io") }
+        }
+      }
+      assert(listener.loggedEvents.toSeq === Seq(event))
+    }
+  }
+
+  test("Parallel replay keeps filters and listener callbacks on the calling thread") {
+    val bus = new ReplayListenerBus()
+    val caller = Thread.currentThread()
+    var delivered = 0
+    bus.addListener(new SparkFirehoseListener {
+      override def onEvent(event: SparkListenerEvent): Unit = {
+        assert(Thread.currentThread() === caller)
+        delivered += 1
+      }
+    })
+    val lines = (0 until 1000).map { i =>
+      JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(i.toLong))
+    }
+    bus.withParallelParsing(4) {
+      assert(bus.replay(new ByteArrayInputStream(lines.mkString("\n")
+        .getBytes(StandardCharsets.UTF_8)), "parallel-callbacks"))
+    }
+    assert(delivered === 1000)
+    delivered = 0
+    bus.withParallelParsing(4) {
+      assert(bus.replay(new ByteArrayInputStream(lines.mkString("\n")
+        .getBytes(StandardCharsets.UTF_8)), "parallel-filter", eventsFilter = _ => {
+        assert(Thread.currentThread() === caller)
+        // A filter that observes listener state must retain the serial behavior.
+        delivered < 1
+      }))
+    }
+    assert(delivered === 1)
+  }
+
+  test("Parallel replay cancels parsing threads on halt and leaves the bus reusable") {
+    val bus = new ReplayListenerBus()
+    val listener = new SparkFirehoseListener {
+      override def onEvent(event: SparkListenerEvent): Unit = throw new HaltReplayException()
+    }
+    bus.addListener(listener)
+    val line = JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(1L))
+    val bytes = Seq.fill(3000)(line).mkString("\n").getBytes(StandardCharsets.UTF_8)
+    bus.withParallelParsing(4) {
+      assert(!bus.replay(new ByteArrayInputStream(bytes), "parallel-halt"))
+    }
+    bus.removeListener(listener)
+    val events = new EventBufferingListener
+    bus.addListener(events)
+    bus.withParallelParsing(4) {
+      assert(bus.replay(new ByteArrayInputStream(bytes), "parallel-reuse"))
+    }
+    assert(events.loggedEvents.size === 3000)
+  }
+
+  for (rolling <- Seq(false, true)) {
+    gridTest(s"Parallel replay preserves all events for rolling=$rolling")(
+      Seq(None) ++ CompressionCodec.ALL_COMPRESSION_CODECS.map(Some(_))) { codec =>
+      val conf = getLoggingConf(new Path(testDir.toURI), codec)
+      val hadoopConf = SparkHadoopUtil.get.newConfiguration(conf)
+      val events = Seq[SparkListenerEvent](
+        SparkListenerApplicationStart("parallel", Some("app"), 1L, "user", None)) ++
+        (0 until 1100).map(i => SparkListenerJobEnd(i, i.toLong, JobSucceeded)) ++
+        Seq(SparkListenerApplicationEnd(2000L))
+      val files = if (rolling) {
+        writeEventsToRollingWriter(fileSystem, "parallel", testDir, conf, hadoopConf,
+          events.grouped(400).toSeq: _*)
+      } else {
+        val path = writeEventLogFile(conf, hadoopConf, testDir, 0, events)
+        Seq(fileSystem.getFileStatus(new Path(path)))
+      }
+      val bus = new ReplayListenerBus()
+      val listener = new EventBufferingListener
+      bus.addListener(listener)
+      bus.withParallelParsing(4) {
+        files.foreach { file =>
+          Utils.tryWithResource(EventLogFileReader.openEventLog(file.getPath, fileSystem)) { in =>
+            assert(bus.replay(in, file.getPath.toString))
+          }
+        }
+      }
+      assert(listener.loggedEvents.toVector === events.map(JsonProtocol.sparkEventToJsonString))
+    }
   }
 
   test("Simple replay") {
@@ -469,26 +793,26 @@ class ReplayListenerSuite extends SparkFunSuite with BeforeAndAfter with LocalSp
     }
 
     // Read the compressed .inprogress file and verify only first event was parsed.
-    val conf = getLoggingConf(logFilePath)
-    val replayer = new ReplayListenerBus()
+    Seq(1, 4).foreach { threads =>
+      val replayer = new ReplayListenerBus()
+      val eventMonster = new EventBufferingListener
+      replayer.addListener(eventMonster)
+      replayer.withParallelParsing(threads) {
+        // Verify the replay returns the events given the input may be truncated.
+        val logData = EventLogFileReader.openEventLog(logFilePath, fileSystem)
+        Utils.tryWithResource(new EarlyEOFInputStream(logData, buffered.size - 10)) { failing =>
+          replayer.replay(failing, logFilePath.toString, true)
+          assert(eventMonster.loggedEvents.size === 1)
+          assert(failing.didFail)
+        }
 
-    val eventMonster = new EventBufferingListener
-    replayer.addListener(eventMonster)
-
-    // Verify the replay returns the events given the input maybe truncated.
-    val logData = EventLogFileReader.openEventLog(logFilePath, fileSystem)
-    Utils.tryWithResource(new EarlyEOFInputStream(logData, buffered.size - 10)) { failingStream =>
-      replayer.replay(failingStream, logFilePath.toString, true)
-
-      assert(eventMonster.loggedEvents.size === 1)
-      assert(failingStream.didFail)
-    }
-
-    // Verify the replay throws the EOF exception since the input may not be truncated.
-    val logData2 = EventLogFileReader.openEventLog(logFilePath, fileSystem)
-    Utils.tryWithResource(new EarlyEOFInputStream(logData2, buffered.size - 10)) { failingStream2 =>
-      intercept[EOFException] {
-        replayer.replay(failingStream2, logFilePath.toString, false)
+        // Verify the replay throws the EOF exception for a completed file.
+        val logData2 = EventLogFileReader.openEventLog(logFilePath, fileSystem)
+        Utils.tryWithResource(new EarlyEOFInputStream(logData2, buffered.size - 10)) { failing =>
+          intercept[EOFException] {
+            replayer.replay(failing, logFilePath.toString, false)
+          }
+        }
       }
     }
   }

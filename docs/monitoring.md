@@ -337,6 +337,41 @@ Security options for the Spark History Server are covered more detail in the
     <td>2.4.0</td>
   </tr>
   <tr>
+    <td>spark.history.fs.eventLog.parallelParsing.threads</td>
+    <td>1</td>
+    <td>
+      Number of threads that parse event log JSON for each application during a full UI replay.
+      Must be positive. The default, <code>1</code>, parses serially. Reads, decompression, event
+      construction and listener updates remain serial. Each application whose UI is being rebuilt
+      uses its own parsing threads, so several applications loading at once can each use this many
+      threads, in addition to the <code>spark.history.fs.numReplayThreads</code> threads that scan
+      event logs for the application list. Choose a value that leaves enough cores for both.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.eventLog.parallelParsing.maxBatchLines</td>
+    <td>256</td>
+    <td>
+      Maximum lines in each batch given to a JSON parsing thread during parallel full UI replay.
+      Must be positive.
+      Each batch ends when either this limit or <code>maxBatchSize</code> is reached.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.eventLog.parallelParsing.maxBatchSize</td>
+    <td>512k</td>
+    <td>
+      Maximum estimated raw input size of each batch given to a JSON parsing thread, counting two
+      bytes per character. Must be positive; size suffixes such as <code>k</code> and <code>m</code>
+      are supported. Each batch ends at this limit or the line limit. A larger event is processed
+      alone, subject to <code>spark.history.fs.eventLog.maxLineLength</code>. Parsed JSON trees
+      require additional memory beyond this input size. Batch limits apply when parsing in parallel.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
     <td>spark.history.fs.inProgressOptimization.enabled</td>
     <td>true</td>
     <td>

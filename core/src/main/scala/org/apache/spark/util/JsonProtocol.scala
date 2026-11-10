@@ -938,8 +938,11 @@ private[spark] object JsonProtocol extends JsonUtils {
   }
 
   def sparkEventFromJson(json: String): SparkListenerEvent = {
-    sparkEventFromJson(mapper.readTree(json))
+    sparkEventFromJson(parseEventJson(json))
   }
+
+  /** Builds a JSON tree without constructing an event or invoking a custom event constructor. */
+  def parseEventJson(json: String): JsonNode = mapper.readTree(json)
 
   def sparkEventFromJson(json: JsonNode): SparkListenerEvent = {
     import SPARK_LISTENER_EVENT_FORMATTED_CLASS_NAMES._

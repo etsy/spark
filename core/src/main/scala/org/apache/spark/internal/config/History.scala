@@ -165,6 +165,42 @@ private[spark] object History {
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("1m")
 
+  val EVENT_LOG_PARSER_THREADS =
+    ConfigBuilder("spark.history.fs.eventLog.parallelParsing.threads")
+      .doc("Number of threads that parse event log JSON for each application during full UI " +
+        "replay. The default, 1, parses serially. Event log reads, decompression and listener " +
+        "updates remain serial. Each application whose UI is being rebuilt uses its own " +
+        "threads, in addition to spark.history.fs.numReplayThreads, so choose a value that " +
+        "leaves enough cores for both.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ > 0, "The number of event log parser threads must be positive.")
+      .createWithDefault(1)
+
+  val EVENT_LOG_PARSER_MAX_BATCH_LINES =
+    ConfigBuilder("spark.history.fs.eventLog.parallelParsing.maxBatchLines")
+      .doc("Maximum event log lines in each batch given to a JSON parsing thread during " +
+        "parallel full UI replay. A batch ends when either this limit or the batch size limit " +
+        "is reached.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ > 0, "The maximum event log parser batch lines must be positive.")
+      .createWithDefault(256)
+
+  val EVENT_LOG_PARSER_MAX_BATCH_SIZE =
+    ConfigBuilder("spark.history.fs.eventLog.parallelParsing.maxBatchSize")
+      .doc("Maximum estimated raw input size of each batch given to a JSON parsing thread " +
+        "during parallel full UI replay, counting two bytes per character. A batch ends at " +
+        "this limit or the line limit. A larger event is processed alone within the existing " +
+        "event line limit. Parsed JSON trees require additional memory beyond this input size.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ > 0, "The maximum event log parser batch size must be positive.")
+      .createWithDefaultString("512k")
+
   val EVENT_LOG_MAX_LINE_LENGTH_LIMIT: Int = 512 * 1024 * 1024
 
   val EVENT_LOG_MAX_LINE_LENGTH =

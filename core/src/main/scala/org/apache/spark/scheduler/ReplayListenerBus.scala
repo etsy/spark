@@ -19,10 +19,15 @@ package org.apache.spark.scheduler
 
 import java.io.{EOFException, InputStream, InputStreamReader, IOException}
 import java.nio.charset.{CodingErrorAction, StandardCharsets}
+import java.util.concurrent.{Callable, ExecutionException, ExecutorService, Future, TimeUnit}
 
 import scala.annotation.tailrec
+import scala.collection.mutable
+import scala.util.Try
+import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.core.{JsonParseException, JsonProcessingException}
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException
 
 import org.apache.spark.SparkConf
@@ -30,7 +35,7 @@ import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config.History
 import org.apache.spark.scheduler.ReplayListenerBus._
-import org.apache.spark.util.JsonProtocol
+import org.apache.spark.util.{JsonProtocol, ThreadUtils}
 
 /**
  * A SparkListenerBus that can be used to replay events from serialized event data.
@@ -51,6 +56,41 @@ private[spark] class ReplayListenerBus(
     ReplayListenerBus.normalizeMaxLineLength(maxLineLength)
 
   private var skippedLines = 0L
+  private var parserPool: Option[ParserPool] = None
+
+  /** Shares one parser pool across all files of an application, with ordered event delivery. */
+  private[spark] def withParallelParsing[T](
+      threads: Int,
+      maxBatchLines: Int = History.EVENT_LOG_PARSER_MAX_BATCH_LINES.defaultValue.get,
+      maxBatchBytes: Long = History.EVENT_LOG_PARSER_MAX_BATCH_SIZE.defaultValue.get)(
+      replay: => T): T = {
+    require(threads > 0, "The number of parser threads must be positive")
+    require(maxBatchLines > 0, "The maximum parser batch lines must be positive")
+    require(maxBatchBytes > 0, "The maximum parser batch bytes must be positive")
+    require(parserPool.isEmpty, "Parallel parsing scopes cannot be nested")
+    if (threads == 1) {
+      replay
+    } else {
+      val pool = ThreadUtils.newDaemonFixedThreadPool(threads, "eventlog-json-parser")
+      parserPool = Some(ParserPool(pool, threads, maxBatchLines, maxBatchBytes))
+      try {
+        replay
+      } finally {
+        parserPool = None
+        pool.shutdownNow()
+        val interrupted = Thread.interrupted()
+        try {
+          if (!pool.awaitTermination(10, TimeUnit.SECONDS)) {
+            logWarning("Event log JSON parsing threads did not terminate within 10 seconds")
+          }
+        } catch {
+          case _: InterruptedException => Thread.currentThread().interrupt()
+        } finally {
+          if (interrupted) Thread.currentThread().interrupt()
+        }
+      }
+    }
+  }
 
   /**
    * Number of over-long lines skipped so far by replay calls on an [[InputStream]]. The
@@ -96,7 +136,20 @@ private[spark] class ReplayListenerBus(
       maybeTruncated: Boolean,
       eventsFilter: ReplayEventsFilter): Boolean = {
     val lines = boundedLines(logData, sourceName, startOffset)
-    replayEntries(lines, sourceName, startOffset, maybeTruncated, eventsFilter)
+    parserPool match {
+      case Some(settings) if eventsFilter eq SELECT_ALL_FILTER =>
+        val parsed = new OrderedEventParser(lines, settings.executor, settings.threads,
+          JsonProtocol.parseEventJson, settings.maxBatchLines, settings.maxBatchBytes)
+        try {
+          replayEntries[ParsedLine](parsed, sourceName, startOffset, maybeTruncated, eventsFilter,
+            entry => JsonProtocol.sparkEventFromJson(entry.json.get), _.line)
+        } finally {
+          parsed.close()
+        }
+      case _ =>
+        replayEntries[String](lines, sourceName, startOffset, maybeTruncated, eventsFilter,
+          JsonProtocol.sparkEventFromJson, identity)
+    }
   }
 
   /**
@@ -195,31 +248,34 @@ private[spark] class ReplayListenerBus(
       sourceName: String,
       maybeTruncated: Boolean,
       eventsFilter: ReplayEventsFilter): Boolean = {
-    replayEntries(lines.zipWithIndex, sourceName, 0L, maybeTruncated, eventsFilter)
+    replayEntries[String](lines.zipWithIndex, sourceName, 0L, maybeTruncated, eventsFilter,
+      JsonProtocol.sparkEventFromJson, identity)
   }
 
-  private def replayEntries(
-      lines: Iterator[(String, Int)],
+  private def replayEntries[T](
+      lines: Iterator[(T, Int)],
       sourceName: String,
       startOffset: Long,
       maybeTruncated: Boolean,
-      eventsFilter: ReplayEventsFilter): Boolean = {
+      eventsFilter: ReplayEventsFilter,
+      parseEvent: T => SparkListenerEvent,
+      lineText: T => String): Boolean = {
     var currentLine: String = null
     var lineNumber: Int = 0
     val unrecognizedEvents = new scala.collection.mutable.HashSet[String]
     val unrecognizedProperties = new scala.collection.mutable.HashSet[String]
 
     try {
-      val lineEntries = lines.filter { case (line, _) => eventsFilter(line) }
+      val lineEntries = lines.filter { case (line, _) => eventsFilter(lineText(line)) }
 
       while (lineEntries.hasNext) {
         try {
           val entry = lineEntries.next()
 
-          currentLine = entry._1
+          currentLine = lineText(entry._1)
           lineNumber = entry._2 + 1
 
-          postToAll(JsonProtocol.sparkEventFromJson(currentLine))
+          postToAll(parseEvent(entry._1))
         } catch {
           case e: ClassNotFoundException =>
             // Ignore unknown events, parse through the event log file.
@@ -315,6 +371,150 @@ private[spark] object ReplayListenerBus {
 
   // utility filter that selects all event logs during replay
   val SELECT_ALL_FILTER: ReplayEventsFilter = { (eventString: String) => true }
+
+  private[scheduler] case class ParsedLine(line: String, json: Try[JsonNode])
+
+  private case class ParserPool(
+      executor: ExecutorService,
+      threads: Int,
+      maxBatchLines: Int,
+      maxBatchBytes: Long)
+
+  /**
+   * Parses bounded batches ahead of ordered replay. Only the caller reads the input, and parser
+   * failures are kept with their lines until replay reaches them. A large line forms a singleton
+   * barrier, preventing another large line from being read while its tree is still pending.
+   */
+  private[scheduler] class OrderedEventParser(
+      lines: Iterator[(String, Int)],
+      pool: ExecutorService,
+      threads: Int,
+      parseJson: String => JsonNode,
+      maxBatchLines: Int = History.EVENT_LOG_PARSER_MAX_BATCH_LINES.defaultValue.get,
+      maxBatchBytes: Long = History.EVENT_LOG_PARSER_MAX_BATCH_SIZE.defaultValue.get)
+    extends Iterator[(ParsedLine, Int)] with AutoCloseable {
+
+    require(threads > 0 && maxBatchLines > 0 && maxBatchBytes > 0)
+
+    private case class Batch(
+        result: Future[Vector[(ParsedLine, Int)]],
+        large: Boolean)
+
+    private val pending = new mutable.Queue[Batch]()
+    private var current = Iterator.empty[(ParsedLine, Int)]
+    private var lookahead: (String, Int) = null
+    private var readFailure: Throwable = null
+    private var endOfInput = false
+    private var largePending = false
+    private var currentIsLarge = false
+    private var closed = false
+
+    private def readBatch(): Vector[(String, Int)] = {
+      val entries = new mutable.ArrayBuffer[(String, Int)]()
+      var bytes = 0L
+      var full = false
+      try {
+        while (!full && !endOfInput && entries.size < maxBatchLines) {
+          val entry = if (lookahead != null) {
+            val value = lookahead
+            lookahead = null
+            value
+          } else if (lines.hasNext) {
+            lines.next()
+          } else {
+            endOfInput = true
+            null
+          }
+          if (entry != null) {
+            // Account for UTF-16 storage even when compact strings use fewer bytes.
+            val size = 2L * entry._1.length
+            if (entries.nonEmpty && bytes + size > maxBatchBytes) {
+              lookahead = entry
+              full = true
+            } else {
+              entries += entry
+              bytes += size
+              full = bytes >= maxBatchBytes
+            }
+          }
+        }
+      } catch {
+        case NonFatal(e) =>
+          // Deliver every earlier line before reporting a read/decompression failure.
+          readFailure = e
+          endOfInput = true
+      }
+      entries.toVector
+    }
+
+    private def fillPending(): Unit = {
+      while (pending.size < threads && !endOfInput && !largePending) {
+        val entries = readBatch()
+        if (entries.nonEmpty) {
+          val large = entries.size == 1 && 2L * entries.head._1.length > maxBatchBytes
+          val future = pool.submit(new Callable[Vector[(ParsedLine, Int)]] {
+            override def call(): Vector[(ParsedLine, Int)] = entries.map { case (line, index) =>
+              if (Thread.currentThread().isInterrupted) {
+                throw new InterruptedException("Event log JSON parsing was cancelled")
+              }
+              (ParsedLine(line, Try(parseJson(line))), index)
+            }
+          })
+          pending.enqueue(Batch(future, large))
+          largePending = large
+        }
+      }
+    }
+
+    override def hasNext: Boolean = {
+      if (closed) {
+        false
+      } else if (current.hasNext) {
+        true
+      } else {
+        current = Iterator.empty
+        if (currentIsLarge) {
+          currentIsLarge = false
+          largePending = false
+        }
+        fillPending()
+        if (pending.nonEmpty) {
+          true
+        } else if (readFailure != null) {
+          throw readFailure
+        } else {
+          false
+        }
+      }
+    }
+
+    override def next(): (ParsedLine, Int) = {
+      if (!hasNext) throw new NoSuchElementException("No more parsed event log lines")
+      if (!current.hasNext) {
+        val batch = pending.dequeue()
+        try {
+          current = batch.result.get().iterator
+        } catch {
+          case e: ExecutionException => throw e.getCause
+          case e: InterruptedException =>
+            Thread.currentThread().interrupt()
+            throw e
+        }
+        currentIsLarge = batch.large
+        if (!largePending) fillPending()
+      }
+      current.next()
+    }
+
+    override def close(): Unit = {
+      closed = true
+      pending.foreach(_.result.cancel(true))
+      pending.clear()
+      current = Iterator.empty
+      lookahead = null
+      readFailure = null
+    }
+  }
 
   /** Accumulates a bounded prefix of one decoded line, allowing a possible trailing CR. */
   private[scheduler] class BoundedLineBuffer(maxLineLength: Int) {

@@ -103,6 +103,13 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     testAppLogParsing(false, true)
   }
 
+  gridTest("parse application logs with configured parallel parsing")(Seq(1, 2)) { threads =>
+    testAppLogParsing(inMemory = false, useHybridStore = true, extraConf = Seq(
+      EVENT_LOG_PARSER_THREADS.key -> threads.toString,
+      EVENT_LOG_PARSER_MAX_BATCH_LINES.key -> "1",
+      EVENT_LOG_PARSER_MAX_BATCH_SIZE.key -> "64b"))
+  }
+
   test("SPARK-41685: Verify the configurable serializer for history server") {
     val conf = createTestConf()
     val serializerOfKVStore = KVUtils.serializerForHistoryServer(conf)
@@ -114,9 +121,13 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     }
   }
 
-  private def testAppLogParsing(inMemory: Boolean, useHybridStore: Boolean = false): Unit = {
+  private def testAppLogParsing(
+      inMemory: Boolean,
+      useHybridStore: Boolean = false,
+      extraConf: Seq[(String, String)] = Nil): Unit = {
     val clock = new ManualClock(12345678)
     val conf = createTestConf(inMemory = inMemory, useHybridStore = useHybridStore)
+      .setAll(extraConf)
     val provider = new FsHistoryProvider(conf, clock)
 
     // Write a new-style application log.

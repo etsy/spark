@@ -189,6 +189,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
 
   private val storePath = conf.get(LOCAL_STORE_DIR).map(new File(_))
   private val fastInProgressParsing = conf.get(FAST_IN_PROGRESS_PARSING)
+  private val eventLogParserThreads = conf.get(EVENT_LOG_PARSER_THREADS)
+  private val eventLogParserMaxBatchLines = conf.get(EVENT_LOG_PARSER_MAX_BATCH_LINES)
+  private val eventLogParserMaxBatchSize = conf.get(EVENT_LOG_PARSER_MAX_BATCH_SIZE)
 
   private val hybridStoreEnabled = conf.get(History.HYBRID_STORE_ENABLED)
   private val hybridStoreDiskBackend =
@@ -1459,7 +1462,10 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     try {
       val eventLogFiles = reader.listEventLogFiles
       logInfo(log"Parsing ${MDC(PATH, reader.rootPath)} to re-build UI...")
-      parseAppEventLogs(eventLogFiles, replayBus, !reader.completed)
+      replayBus.withParallelParsing(
+          eventLogParserThreads, eventLogParserMaxBatchLines, eventLogParserMaxBatchSize) {
+        parseAppEventLogs(eventLogFiles, replayBus, !reader.completed)
+      }
       trackingStore.close(false)
       logInfo(log"Finished parsing ${MDC(PATH, reader.rootPath)}")
     } catch {
